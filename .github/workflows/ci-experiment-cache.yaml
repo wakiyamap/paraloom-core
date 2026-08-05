@@ -1,0 +1,155 @@
+name: CI Experiment (cache)
+
+# Measurement-only workflow. Not for upstream.
+#
+# Question: can `cache-workspace-crates: true` make the build job's own
+# artifacts reach the jobs that `needs:` it, or does the downstream job
+# rebuild regardless?
+#
+# Two pairs run in parallel. Within each pair the test job `needs:` the
+# build job, so it restores whatever that build job just saved -- the
+# same topology as ci.yaml today.
+#
+#   g -> h   cache-workspace-crates: true
+#   i -> j   defaults (what ci.yaml does now)
+#
+# The answer is h's test-step time against j's. If the handoff works, h
+# skips the ~250s rebuild and j does not.
+#
+# Watch for one failure mode: restore.ts calls cleanTargetDir with
+# checkTimestamp=true, which drops artifacts older than the freshest
+# source file. The downstream job checks out fresh, so its sources may
+# be newer than the artifacts the upstream job built. The "target size
+# after restore" steps below are there to catch that.
+#
+# Bump `tag` to force a cold round.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "cache namespace (bump to force a cold round)"
+        required: true
+        default: "cache1"
+
+env:
+  RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+
+jobs:
+
+  # ============================================ pair 1: workspace crates cached
+  g-build-wsc:
+    name: "g / build, cache-workspace-crates"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/local/share/boost /usr/local/lib/android \
+                      /usr/share/swift "$AGENT_TOOLSDIRECTORY"
+          sudo docker system prune -af
+          sudo apt-get clean
+      - run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "wsc-${{ inputs.tag }}"
+          cache-workspace-crates: true
+
+      - name: Build all targets
+        run: cargo build --all-features --all-targets
+
+      - name: Target size before save
+        if: always()
+        run: du -sh target 2>/dev/null; du -sh target/debug 2>/dev/null || true
+
+  h-test-wsc:
+    name: "h / test, restores g"
+    runs-on: ubuntu-latest
+    needs: g-build-wsc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/local/share/boost /usr/local/lib/android \
+                      /usr/share/swift "$AGENT_TOOLSDIRECTORY"
+          sudo docker system prune -af
+          sudo apt-get clean
+      - run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: dtolnay/rust-toolchain@stable
+
+      # save-if: false so this job only reads. Same shared-key as g, so it
+      # restores exactly what g saved.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "wsc-${{ inputs.tag }}"
+          cache-workspace-crates: true
+          save-if: false
+
+      # If the restore kept g's workspace artifacts, this is large. If
+      # cleanTargetDir dropped them on the timestamp check, it is small --
+      # which would answer the question on its own, before any timing.
+      - name: Target size after restore
+        run: |
+          du -sh target 2>/dev/null || echo "no target/"
+          ls target/debug/deps 2>/dev/null | wc -l
+
+      # The number that matters. Compare against j.
+      - name: Run all tests
+        run: cargo test --tests --all-features
+
+  # ============================================ pair 2: control, current config
+  i-build-plain:
+    name: "i / build, current cache config"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/local/share/boost /usr/local/lib/android \
+                      /usr/share/swift "$AGENT_TOOLSDIRECTORY"
+          sudo docker system prune -af
+          sudo apt-get clean
+      - run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "plain-${{ inputs.tag }}"
+
+      - name: Build all targets
+        run: cargo build --all-features --all-targets
+
+      - name: Target size before save
+        if: always()
+        run: du -sh target 2>/dev/null; du -sh target/debug 2>/dev/null || true
+
+  j-test-plain:
+    name: "j / test, restores i"
+    runs-on: ubuntu-latest
+    needs: i-build-plain
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /usr/local/share/boost /usr/local/lib/android \
+                      /usr/share/swift "$AGENT_TOOLSDIRECTORY"
+          sudo docker system prune -af
+          sudo apt-get clean
+      - run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "plain-${{ inputs.tag }}"
+          save-if: false
+
+      - name: Target size after restore
+        run: |
+          du -sh target 2>/dev/null || echo "no target/"
+          ls target/debug/deps 2>/dev/null | wc -l
+
+      - name: Run all tests
+        run: cargo test --tests --all-features
